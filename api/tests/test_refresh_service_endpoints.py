@@ -62,7 +62,7 @@ def test_preflight_is_exposed_to_the_ui(client, monkeypatch):
 
 
 def test_discovery_rejects_unimplemented_connector(client):
-    response = client.post("/api/v1/scheduler/discover-tables", json={"source_type": "oracle", "credentials": {}})
+    response = client.post("/api/v1/scheduler/discover-tables", json={"source_type": "db2", "credentials": {}})
     assert response.status_code == 400
     assert "not available" in response.json()["detail"]
 

@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel
 
 logger = logging.getLogger("vtab.server")
-from .storage import Store, META, DEMO
+from .storage import Store, META, DEMO, mask_sensitive_config, restore_masked_config, strip_sensitive_config
 from .demo import seed, default_project, blank_project
 from .transform_engine import preview, materialize, join_profile, ai_suggestions, suggest_calculated_column
 from .semantic_engine import execute, measure, compile_query, cache_stats, clear_cache, semantic_query_health
@@ -37,8 +37,8 @@ from .dax_v2.service import engine_health as dax_v2_health
 from .measure_registry import merge_measure_registry
 from .measure_catalog import generate_measure_catalog
 from .gemini import generate
-from .local_engine import bootstrap_from_sqlite, ensure_analytics_ready, analytics_status, storage_stats, optimize_storage, delete_managed_table, create_calendar_table, calendar_column_catalog, table_columns, table_types, materialize_query, connect
-from .connectors import demo_metadata,test_connection,import_file,import_file_path,import_cloud,import_database,workbook_sheets,SOURCE_CATALOG,safe_table_name,friendly_table_name,list_google_sheets,list_database_tables
+from .local_engine import bootstrap_from_sqlite, ensure_analytics_ready, analytics_status, storage_stats, optimize_storage, delete_managed_table, create_calendar_table, calendar_column_catalog, table_columns, table_types, materialize_query, connect, promote_staged_table
+from .connectors import demo_metadata,test_connection,import_file,import_file_path,import_cloud,import_database,workbook_sheets,SOURCE_CATALOG,safe_table_name,friendly_table_name,list_google_sheets,list_database_tables,refresh_table_name,stage_table_name,resolve_source_url,WEB_SOURCE_TYPES,FILE_SOURCE_TYPES
 from .exports import report_pdf,report_pptx,send_report_email
 from .paginated_reports import PaginatedReportError, render_paginated_pdf
 from .package_service import export_package, import_package, inspect_package, FORMATS
@@ -205,9 +205,12 @@ class SaveMeasureReq(BaseModel):name:str='';expression:str;originalName:str|None
 class MeasureCatalogReq(BaseModel):limit:int=360
 class BulkMeasureItem(BaseModel):name:str;expression:str;originalName:str|None=None
 class BulkMeasureReq(BaseModel):measures:list[BulkMeasureItem]
-class CloudImportReq(BaseModel):sourceType:str;url:str;name:str|None=None;accessToken:str|None=None;sheetRange:str|None=None
+class CloudImportReq(BaseModel):sourceType:str;url:str;name:str|None=None;accessToken:str|None=None;sheetRange:str|None=None;options:dict|None=None;targetTable:str|None=None
 class SheetsListReq(BaseModel):url:str;accessToken:str|None=None
-class DatabaseImportReq(BaseModel):sourceType:str;config:dict;query:str;name:str|None=None
+class DatabaseImportReq(BaseModel):sourceType:str;config:dict;query:str;name:str|None=None;targetTable:str|None=None
+class DataTablesReq(BaseModel):tables:list[str]|None=None
+class ReconnectReq(BaseModel):tables:list[str];connectionId:str|None=None;sourceType:str|None=None;name:str|None=None;config:dict|None=None;refresh:bool=False
+class DeleteMeasureReq(BaseModel):name:str;project:dict|None=None
 class DatabaseTablesListReq(BaseModel):sourceType:str;config:dict
 class AddModelTableReq(BaseModel):physicalTable:str;semanticName:str|None=None;sourceType:str|None=None
 class ApplyTransformReq(BaseModel):source:str;steps:list[dict];name:str
@@ -1233,6 +1236,7 @@ def get_published_report_model_readiness(report_id: str):
             if 'sqlserver' in k or 'sql_server' in k or 'mssql' in k: return 'sqlserver'
             if 'mysql' in k: return 'mysql'
             if 'sheet' in k: return 'google_sheets'
+            k = {'oracledb': 'oracle', 'supabase': 'supabase_db', 'aws_s3': 's3', 'web': 'web_api'}.get(k, k)
             return k or 'unknown'
 
         sources = [s for s in raw_sources if _clean_type(s.get('type') or s.get('sourceType')) not in ('managed_file', 'published_data', 'snapshot', 'file')]
@@ -1814,9 +1818,23 @@ def _validate_google_sheets_table_mappings(model: dict, config: dict, mappings: 
     return None
 
 
+def _validate_native_query_mappings(payload: dict) -> str | None:
+    """Catch a missing or unsafe query while saving instead of at the next refresh."""
+    from .connectors import NATIVE_FRAME_FAMILIES, _database_family, _mongodb_query, _safe_select
+    family = _database_family(str(payload.get('source_type') or ''))
+    if family not in NATIVE_FRAME_FAMILIES:
+        return None
+    for item in payload.get('table_mappings') or []:
+        table, query = str(item.get('table') or ''), str(item.get('query') or '')
+        try:
+            (_mongodb_query if family == 'mongodb' else _safe_select)(query)
+        except ValueError as error:
+            return f'Table "{table}": {error if query.strip() else "enter the source query or collection."}'
+    return None
+
+
 def _test_semantic_model_connection_payload(semantic_model_id: str, payload: dict, authorization: str | None) -> dict:
-    from .supabase_store import _admin_client, _semantic_model_manager
-    from .credential_vault import decrypt_credentials
+    from .supabase_store import _admin_client, _semantic_model_manager, resolve_connection_secrets
     sb = _admin_client()
     model = _semantic_model_manager(sb, semantic_model_id, _supabase_user_id_from_token(authorization))
     gateway_id = str(payload.get('gateway_id') or '').strip()
@@ -1829,13 +1847,15 @@ def _test_semantic_model_connection_payload(semantic_model_id: str, payload: dic
             return {'ok': False, 'message': f'Gateway "{gateway.get("name") or gateway_id}" is offline.'}
         if gateway.get('execution_mode') != 'service_network':
             return {'ok': False, 'message': 'This on-premises gateway has no connected agent runtime. Install/connect the gateway agent before testing.'}
-    credentials = {key: value for key, value in (payload.get('credentials') or {}).items() if value not in ('', None)}
     connection_id = str(payload.get('id') or '').strip()
+    rows = []
     if connection_id:
-        rows = sb.table('semantic_model_connections').select('credentials_enc').eq('id', connection_id).eq('semantic_model_id', semantic_model_id).limit(1).execute().data or []
-        if rows:
-            credentials = {**decrypt_credentials(rows[0].get('credentials_enc')), **credentials}
-    config = {**(payload.get('connection_config') or {}), **credentials}
+        rows = sb.table('semantic_model_connections').select('source_type,connection_config,credentials_enc').eq('id', connection_id).eq('semantic_model_id', semantic_model_id).limit(1).execute().data or []
+    safe_config, credentials = resolve_connection_secrets(payload, rows[0] if rows else None)
+    config = {**safe_config, **credentials}
+    mapping_error = _validate_native_query_mappings(payload)
+    if mapping_error:
+        return {'ok': False, 'message': mapping_error}
     result = test_connection({'type': payload.get('source_type'), 'config': config})
     if result.get('ok') and str(payload.get('source_type') or '').strip().lower() == 'google_sheets':
         mapping_error = _validate_google_sheets_table_mappings(model, config, payload.get('table_mappings') or [])
@@ -2075,7 +2095,8 @@ def scheduler_create_job(payload: dict, authorization: str | None = Header(defau
     notify_on_success = payload.get('notify_on_success', False)
     if not report_id or not source_type or not cron_expr:
         raise HTTPException(400, 'report_id, source_type, and cron_expr are required')
-    allowed = ('google_sheets', 'postgresql', 'postgres', 'redshift', 'sqlserver', 'synapse', 'fabric_warehouse', 'mysql', 'mariadb', 'snowflake')
+    allowed = ('google_sheets', 'postgresql', 'postgres', 'redshift', 'sqlserver', 'synapse', 'fabric_warehouse', 'mysql', 'mariadb', 'snowflake', 'supabase', 'supabase_db', 'oracle', 'oracledb', 'databricks', 'bigquery', 'mongodb',
+               'web_api', 'azure_blob', 'adls_gen2', 's3', 'aws_s3', 'gcs')
     if source_type not in allowed:
         raise HTTPException(400, f"source_type must be one of: {', '.join(allowed)}")
     try:
@@ -2162,7 +2183,7 @@ def scheduler_discover_tables(payload: dict, authorization: str | None = Header(
             raise HTTPException(400, f'Unable to discover Google Sheets worksheets: {error}')
     try:
         from .connectors import list_database_tables
-        if source_type not in ('postgresql', 'postgres', 'redshift', 'sqlserver', 'synapse', 'fabric_warehouse', 'mysql', 'mariadb', 'snowflake'):
+        if source_type not in ('postgresql', 'postgres', 'redshift', 'sqlserver', 'synapse', 'fabric_warehouse', 'mysql', 'mariadb', 'snowflake', 'supabase', 'supabase_db', 'oracle', 'oracledb', 'databricks', 'bigquery', 'mongodb'):
             raise ValueError(f'Table discovery is not available for {source_type}.')
         return list_database_tables(source_type, credentials)
     except Exception as error:
@@ -2773,10 +2794,8 @@ def admin_connections(): return store.list_connections()
 @app.post('/api/v1/admin/connections')
 def admin_save_connection(payload:dict):
     try:
-        item=store.save_connection(payload);store.log('admin.connection.save',{'id':item['id'],'name':item['name'],'type':item['type']});safe=dict(item);cfg=safe.get('config',{});
-        for k in list(cfg):
-            if any(x in k.lower() for x in ('password','secret','token','key')) and cfg.get(k):cfg[k]='********'
-        return safe
+        item=store.save_connection(payload);store.log('admin.connection.save',{'id':item['id'],'name':item['name'],'type':item['type']})
+        return {**item,'config':mask_sensitive_config(item.get('config') or {})}
     except Exception as e: raise HTTPException(400,str(e))
 
 @app.delete('/api/v1/admin/connections/{connection_id}')
@@ -3010,8 +3029,7 @@ async def package_import(file:UploadFile=File(...)):
 def connectors():return SOURCE_CATALOG
 
 def _safe_source_config(config:dict|None)->dict:
-    secret_tokens={'password','passwd','pwd','secret','clientsecret','client_secret','accesstoken','access_token','refreshtoken','refresh_token','apikey','api_key','token'}
-    return {str(k):v for k,v in (config or {}).items() if str(k).replace('-','').replace('_','').lower() not in {x.replace('_','') for x in secret_tokens}}
+    return strip_sensitive_config(config)
 
 def _record_project_source(table:str,source_type:str,name:str,config:dict|None=None,query:str|None=None)->dict:
     """Keep non-secret source lineage beside the imported managed snapshot."""
@@ -3155,7 +3173,7 @@ def cloud_sheets_list(req:SheetsListReq):
 @app.post('/api/v1/cloud/import')
 def cloud_import(req:CloudImportReq):
     try:
-        result=import_cloud(req.sourceType,req.url,req.name,req.accessToken,req.sheetRange);_record_project_source(result['table'],req.sourceType,req.name or result['table'],{'url':req.url,'sheetRange':req.sheetRange});store.log('cloud.import',{'sourceType':req.sourceType,'table':result['table'],'rows':result['rows'],'dataSourceType':result.get('sourceType','cloud')});return result
+        result=import_cloud(req.sourceType,req.url,req.name,req.accessToken,req.sheetRange,target_table=req.targetTable,options=req.options);_record_project_source(result['table'],req.sourceType,req.name or result['table'],{**(req.options or {}),'url':req.url,'sheetRange':req.sheetRange});store.log('cloud.import',{'sourceType':req.sourceType,'table':result['table'],'rows':result['rows'],'dataSourceType':result.get('sourceType','cloud')});return result
     except Exception as e:raise HTTPException(400,str(e))
 @app.post('/api/v1/database/tables-list')
 def database_tables_list(req:DatabaseTablesListReq):
@@ -3167,8 +3185,292 @@ def database_tables_list(req:DatabaseTablesListReq):
 @app.post('/api/v1/database/import')
 def database_import(req:DatabaseImportReq):
     try:
-        result=import_database(req.sourceType,req.config,req.query,req.name);_record_project_source(result['table'],req.sourceType,req.name or result['table'],req.config,req.query);store.log('database.import',{'sourceType':req.sourceType,'table':result['table'],'rows':result['rows']});clear_cache();return result
+        result=import_database(req.sourceType,req.config,req.query,req.name,target_table=req.targetTable);_record_project_source(result['table'],req.sourceType,req.name or result['table'],req.config,req.query);store.log('database.import',{'sourceType':req.sourceType,'table':result['table'],'rows':result['rows']});clear_cache();return result
     except Exception as e:raise HTTPException(400,str(e))
+def _authoring_data_user(authorization:str|None)->dict:
+    """Guard for routes that use saved credentials or replace authoring data.
+
+    The authoring middleware accepts any well-formed Supabase token, so hosted
+    Services verifies the token and requires an administrator here.
+    """
+    user=_workspace_user(authorization)
+    if user.get('id')!='supabase-cloud-user' or os.environ.get('VTAB_DESKTOP_MODE')=='1':return user
+    from .supabase_store import is_admin_user
+    try:verified=service_authenticate((authorization or '').replace('Bearer ','',1).strip())
+    except Exception as exc:raise HTTPException(401,'Sign in to VTAB Services again.') from exc
+    if not is_admin_user(str(verified.get('id') or '')):raise HTTPException(403,'Administrator role required.')
+    return verified
+
+_CLOUD_REFRESH_TYPES=WEB_SOURCE_TYPES|FILE_SOURCE_TYPES|{'google_sheets','rest','odata','graphql'}
+
+def _data_source_entries(p:dict)->list[dict]:
+    """Every imported physical table with the source that produced it."""
+    entries={str(x.get('physicalTable')):dict(x) for x in p.get('dataSources') or [] if x.get('physicalTable')}
+    for q in p.get('transform',{}).get('queries',[]) or []:
+        table=str(q.get('source') or '')
+        if table and table not in entries:
+            entries[table]={'id':q.get('sourceId'),'name':q.get('sourceName') or table,'type':q.get('sourceType') or 'unknown','physicalTable':table,'configuration':q.get('sourceConfig') or {},'query':q.get('sourceQuery') or ''}
+    return list(entries.values())
+
+def _refresh_blocker(entry:dict)->str|None:
+    kind=str(entry.get('type') or '').lower()
+    if kind in ('managed_file','file','unknown',''):return 'Choose the file again to update this table.'
+    if not entry.get('connectionId'):
+        # A link-shared Google Sheet needs no stored credential.
+        if kind=='google_sheets' and (entry.get('configuration') or {}).get('url'):return None
+        return 'Reconnect this source and save its credentials.'
+    if not store.get_connection(entry['connectionId']):return 'The saved connection was deleted. Reconnect this source.'
+    if kind not in _CLOUD_REFRESH_TYPES and not entry.get('query'):return 'The source query was not recorded. Import this table again.'
+    return None
+
+def _data_status(tables:list[str]|None=None)->dict:
+    p=project();catalog={m['name']:m for m in demo_metadata()};items=[]
+    for entry in _data_source_entries(p):
+        table=entry['physicalTable']
+        if tables and table not in tables:continue
+        meta=catalog.get(table) or {};blocker=_refresh_blocker(entry)
+        items.append({'physicalTable':table,'name':entry.get('name') or table,'type':entry.get('type'),'connectionId':entry.get('connectionId'),
+                      'semanticTables':[n for n,t in p.get('model',{}).get('tables',{}).items() if (t or {}).get('physical')==table],
+                      'available':bool(meta),'rows':meta.get('rowCount'),'updatedAt':(meta.get('storage') or {}).get('updatedAt'),
+                      'refreshable':blocker is None,'message':blocker})
+    return {'ok':True,'sources':items,'refreshable':sum(x['refreshable'] for x in items),'total':len(items)}
+
+def _required_columns(p:dict,table:str)->dict:
+    """Source columns used directly by the model; ETL output is checked when it is rebuilt."""
+    columns={}
+    for definition in p.get('model',{}).get('tables',{}).values():
+        if (definition or {}).get('physical')==table and isinstance(definition.get('columns'),dict):columns.update(definition['columns'])
+    return {'columns':columns}
+
+def _activate_staged(staged:list[tuple[str,str]],p:dict)->list[str]:
+    """Validate every staged table, then swap them in and rebuild dependent ETL tables."""
+    from .refresh_worker import validate_refresh_frame
+    import pandas as pd
+    for stage,target in staged:
+        validate_refresh_frame(pd.DataFrame(columns=table_columns(stage)),target,_required_columns(p,target))
+    for stage,target in staged:promote_staged_table(stage,target)
+    warnings=[];changed={target for _,target in staged};physical={(t or {}).get('physical') for t in p.get('model',{}).get('tables',{}).values()}
+    for q in p.get('transform',{}).get('queries',[]) or []:
+        expected=re.sub(r'[^A-Za-z0-9_]+','_',str(q.get('name') or '')).strip('_')
+        output=next((x for x in physical if x and x in ('ETL_'+expected[:70],'ETL_T_'+expected[:68])),None)
+        if q.get('source') in changed and output:
+            try:materialize(q['source'],q.get('steps') or [],q['name'])
+            except Exception as exc:warnings.append(f"{q.get('name')}: the transformed table keeps its previous data. {exc}")
+    clear_cache()
+    return warnings
+
+def _discard_staged(staged:list[tuple[str,str]]):
+    for stage,_ in staged:
+        try:delete_managed_table(stage)
+        except Exception:pass
+
+def _refresh_tables(tables:list[str]|None)->dict:
+    p=project();entries=[e for e in _data_source_entries(p) if not tables or e['physicalTable'] in tables]
+    missing=sorted(set(tables or [])-{e['physicalTable'] for e in entries})
+    if missing:raise ValueError('No recorded source for: '+', '.join(missing))
+    skipped=[{'physicalTable':e['physicalTable'],'message':_refresh_blocker(e)} for e in entries if _refresh_blocker(e)]
+    if tables and skipped:raise ValueError('; '.join(f"{x['physicalTable']}: {x['message']}" for x in skipped))
+    ready=[e for e in entries if not _refresh_blocker(e)]
+    if not ready:raise ValueError('No imported table can be refreshed yet. Reconnect its source first.')
+    version=uuid.uuid4().hex[:8];staged=[];results=[]
+    try:
+        for entry in ready:
+            target=entry['physicalTable'];kind=str(entry.get('type') or '').lower();recorded=entry.get('configuration') or {}
+            saved=(store.get_connection(entry['connectionId']) or {}).get('config') or {} if entry.get('connectionId') else {}
+            staged.append((stage_table_name(refresh_table_name(target,target),version),target))
+            if kind in _CLOUD_REFRESH_TYPES:
+                config={**recorded,**saved}
+                token=next((config[k] for k in ('accessToken','access_token','bearerToken','token') if config.get(k)),None)
+                result=import_cloud(kind,resolve_source_url(recorded.get('url'),saved.get('url')),None,token,recorded.get('sheetRange'),stage_version=version,target_table=target,options=config)
+            else:result=import_database(kind,{**recorded,**saved},entry['query'],None,stage_version=version,target_table=target)
+            results.append({'physicalTable':target,'rows':result['rows']})
+        warnings=_activate_staged(staged,p)
+    except Exception:
+        _discard_staged(staged);raise
+    store.log('data.refresh',{'tables':[x['physicalTable'] for x in results],'rows':sum(x['rows'] for x in results)})
+    return {'ok':True,'tables':results,'skipped':skipped,'warnings':warnings}
+
+@app.get('/api/v1/data/status')
+def data_status(authorization:str|None=Header(default=None)):
+    _authoring_data_user(authorization)
+    try:return _data_status()
+    except Exception as e:raise HTTPException(400,str(e))
+
+@app.post('/api/v1/data/status')
+def data_status_for_tables(req:DataTablesReq,authorization:str|None=Header(default=None)):
+    _authoring_data_user(authorization)
+    try:return _data_status(req.tables)
+    except Exception as e:raise HTTPException(400,str(e))
+
+@app.post('/api/v1/data/refresh')
+def data_refresh(req:DataTablesReq,authorization:str|None=Header(default=None)):
+    """Reload imported tables; the current data stays active unless all succeed."""
+    _authoring_data_user(authorization)
+    try:return _refresh_tables(req.tables)
+    except Exception as e:raise HTTPException(400,str(e))
+
+@app.get('/api/v1/database/connections')
+def database_connections(authorization:str|None=Header(default=None)):
+    """Saved connections with every credential masked."""
+    _authoring_data_user(authorization)
+    return store.list_connections()
+
+def _reconnect(req:ReconnectReq,cloud:bool)->dict:
+    p=project();entries={e['physicalTable']:e for e in _data_source_entries(p)}
+    missing=[t for t in req.tables if t not in entries]
+    if not req.tables or missing:raise ValueError('Choose the imported tables to reconnect.' if not req.tables else 'Imported table not found: '+', '.join(missing))
+    previous=store.get_connection(req.connectionId) if req.connectionId else None
+    if req.connectionId and not previous:raise ValueError('The saved connection was not found.')
+    kind=str(req.sourceType or (previous or {}).get('type') or '').lower()
+    if (kind in _CLOUD_REFRESH_TYPES)!=cloud:raise ValueError('This source type must be reconnected from the '+('database' if cloud else 'cloud')+' connection form.')
+    config=restore_masked_config({**((previous or {}).get('config') or {}),**(req.config or {})},(previous or {}).get('config') or {})
+    result=test_connection({'type':kind,'config':config})
+    if not result.get('ok'):raise ValueError(result.get('message') or 'Connection test failed.')
+    saved=store.save_connection({'id':req.connectionId,'name':req.name or (previous or {}).get('name') or kind,'type':kind,'config':config})
+    safe=strip_sensitive_config(config)
+    for table in req.tables:
+        # Only the source changes: table names, relationships and measures stay as they are.
+        entry={**entries[table],'type':kind,'connectionId':saved['id'],'configuration':{**(entries[table].get('configuration') or {}),**safe}}
+        entry['id']=entry.get('id') or 'source-'+str(uuid.uuid5(uuid.NAMESPACE_URL,f'{kind}:{table}'))
+        p['dataSources']=[x for x in p.get('dataSources') or [] if x.get('physicalTable')!=table]+[entry]
+        for q in p.get('transform',{}).get('queries',[]) or []:
+            if q.get('source')==table:q.update({'sourceId':entry['id'],'sourceType':kind,'sourceConfig':entry['configuration']})
+    store.save_project(p);store.log('connection.reconnect',{'id':saved['id'],'type':kind,'tables':req.tables})
+    return {'ok':True,'connectionId':saved['id'],'message':result.get('message'),'refresh':_refresh_tables(req.tables) if req.refresh else None}
+
+@app.post('/api/v1/database/connections/reconnect')
+def reconnect_database(req:ReconnectReq,authorization:str|None=Header(default=None)):
+    _authoring_data_user(authorization)
+    try:return _reconnect(req,False)
+    except Exception as e:raise HTTPException(400,str(e))
+
+@app.post('/api/v1/cloud/connections/reconnect')
+def reconnect_cloud(req:ReconnectReq,authorization:str|None=Header(default=None)):
+    _authoring_data_user(authorization)
+    try:return _reconnect(req,True)
+    except Exception as e:raise HTTPException(400,str(e))
+
+@app.post('/api/v1/files/rebind')
+async def rebind_file(file:UploadFile=File(...),physicalTable:str=Form(...),sheet:str|None=Form(default=None),authorization:str|None=Header(default=None)):
+    """Replace a file-based table with a new file while keeping its model and visuals."""
+    _authoring_data_user(authorization)
+    filename=Path(file.filename or 'upload.csv').name;suffix=Path(filename).suffix.lower()
+    if suffix not in {'.csv','.tsv','.txt','.xlsx','.xls','.json','.jsonl','.parquet','.xml'}:raise HTTPException(400,'Unsupported file type.')
+    max_bytes=int(os.environ.get('VTAB_MAX_UPLOAD_MB','2048'))*1024*1024
+    tmp_path=None;total=0;staged=[]
+    try:
+        p=project();entry=next((e for e in _data_source_entries(p) if e['physicalTable']==physicalTable),None)
+        if not entry:raise ValueError('Imported table not found.')
+        with tempfile.NamedTemporaryFile(delete=False,suffix=suffix) as tmp:
+            tmp_path=Path(tmp.name)
+            while True:
+                chunk=await file.read(8*1024*1024)
+                if not chunk:break
+                total+=len(chunk)
+                if total>max_bytes:raise HTTPException(413,f'Upload exceeds VTAB_MAX_UPLOAD_MB ({max_bytes//1024//1024} MB).')
+                tmp.write(chunk)
+        # Re-use the recorded worksheet; never fall back silently to another one.
+        sheet=sheet or (entry.get('configuration') or {}).get('sheet')
+        if sheet and suffix in ('.xlsx','.xls') and sheet not in [s['name'] for s in workbook_sheets(tmp_path)]:raise ValueError(f'Worksheet "{sheet}" was not found in {filename}.')
+        version=uuid.uuid4().hex[:8];staged=[(stage_table_name(refresh_table_name(physicalTable,physicalTable),version),physicalTable)]
+        result=import_file_path(filename,tmp_path,sheet,total,version,physicalTable)
+        warnings=_activate_staged(staged,p)
+        entry.update({'type':'managed_file','name':filename,'configuration':{'fileName':filename,'sheet':sheet}});entry.pop('connectionId',None)
+        p['dataSources']=[x for x in p.get('dataSources') or [] if x.get('physicalTable')!=physicalTable]+[entry]
+        store.save_project(p);store.log('file.rebind',{'filename':filename,'table':physicalTable,'rows':result['rows']})
+        return {'ok':True,'table':physicalTable,'rows':result['rows'],'warnings':warnings}
+    except HTTPException:
+        _discard_staged(staged);raise
+    except Exception as e:
+        _discard_staged(staged);raise HTTPException(400,str(e))
+    finally:
+        if tmp_path and tmp_path.exists():
+            try:tmp_path.unlink()
+            except Exception:pass
+
+def _rename_table_in_dax(formula:str,old:str,new:str)->str:
+    """Rename a table in DAX, leaving text literals and [column] names alone."""
+    name,equals,body=formula.partition('=')
+    quoted="'"+new.replace("'","''")+"'"
+    replacement=new if re.fullmatch(r'[A-Za-z_]\w*',new) else quoted
+    token=re.compile(r'"(?:[^"]|"")*"|\[[^\]]*\]|\'(?:[^\']|\'\')*\'|[A-Za-z_]\w*(?!\w|\s*\()')
+    def swap(match):
+        text=match.group(0)
+        if text.startswith("'"):return quoted if text[1:-1].replace("''","'").casefold()==old.casefold() else text
+        return replacement if text.casefold()==old.casefold() else text
+    return name+equals+token.sub(swap,body) if equals else token.sub(swap,formula)
+
+def _rename_semantic_table(p:dict,old:str,new:str)->None:
+    """Rename a model table everywhere it is referenced: fields, DAX and metadata."""
+    model=p.setdefault('model',{});tables=model.setdefault('tables',{})
+    if old==new:return
+    if old not in tables:raise ValueError(f"Table '{old}' was not found.")
+    if any(name.casefold()==new.casefold() for name in tables if name!=old):raise ValueError(f"A table named '{new}' already exists.")
+    model['tables']={new if name==old else name:value for name,value in tables.items()}
+    prefix=old+'.'
+    def field(value):return new+value[len(old):] if isinstance(value,str) and value.startswith(prefix) else value
+    def walk(value):
+        if isinstance(value,dict):return {field(k):walk(v) for k,v in value.items()}
+        if isinstance(value,list):return [walk(v) for v in value]
+        return field(value)
+    for key in ('columnTypes','columnFormats'):
+        if isinstance(model.get(key),dict):model[key]={field(k):v for k,v in model[key].items()}
+    _retarget_relationship_table(model,old,new)
+    if p.get('report'):p['report']=walk(p['report'])
+    for key in ('paginatedReports','security'):
+        if p.get(key):p[key]=walk(p[key])
+    for role in (p.get('security') or {}).get('roles') or []:
+        for rule in [role,*(role.get('rules') or []),*(role.get('filters') or [])]:
+            if isinstance(rule,dict) and rule.get('table')==old:rule['table']=new
+    model['measures']={name:_rename_table_in_dax(expr,old,new) if isinstance(expr,str) else expr for name,expr in (model.get('measures') or {}).items()}
+    catalog=model.get('semanticCatalog') or {}
+    if old in (catalog.get('tables') or {}):
+        catalog['tables'][new]=catalog['tables'].pop(old)  # keeps the stable table id
+    catalog=ensure_semantic_catalog(model)
+    for name,definition in (model.get('measureDefinitions') or {}).items():
+        if name not in model['measures'] or not isinstance(definition,dict):continue
+        formula=model['measures'][name];analysis=analyze_dax_v2(formula,model)
+        definition.update({'formula':formula,'formulaHash':hashlib.sha256((analysis.canonical_source or formula).encode('utf-8')).hexdigest()})
+        if analysis.valid:definition['dependencies']=analysis.payload()['dependencies']
+        catalog['measures'].setdefault(name,{})['formulaRevision']=definition['formulaHash']
+
+@app.put('/api/v1/transform/queries/{query_id}/name')
+def rename_transform_query(query_id:str,payload:dict):
+    """Rename a query and its loaded model table without breaking measures or visuals."""
+    name=str(payload.get('name') or '').strip()[:80]
+    if not name or re.search(r'[\[\].]',name):raise HTTPException(400,'Enter a query name without dots or square brackets.')
+    p=project();queries=p.get('transform',{}).get('queries',[]) or []
+    query=next((q for q in queries if q.get('id')==query_id),None)
+    if not query:raise HTTPException(404,'Query not found')
+    if any(q is not query and str(q.get('name') or '').casefold()==name.casefold() for q in queries):raise HTTPException(400,f"A query named '{name}' already exists.")
+    old=query.get('name');tables=p.get('model',{}).get('tables',{})
+    # The refresh rebuilds ETL output by query name, so move the output with it.
+    try:
+        if old in tables:
+            physical=str(tables[old].get('physical') or '')
+            if physical.startswith('ETL_') and old!=name:
+                _rename_semantic_table(p,old,name)
+                p['model']['tables'][name]['physical'],_,_=materialize(query['source'],query.get('steps') or [],name)
+            else:_rename_semantic_table(p,old,name)
+        query['name']=name
+    except Exception as e:raise HTTPException(400,str(e))
+    store.save_project(p);clear_cache();store.log('transform.query.rename',{'id':query_id,'from':old,'to':name})
+    return {'ok':True,'queryId':query_id,'name':name,'project':p}
+
+@app.post('/api/v1/measures/delete')
+def delete_measure(req:DeleteMeasureReq):
+    """Delete a measure that no other measure depends on."""
+    p=req.project if req.project is not None else project();model=p.setdefault('model',{});measures=model.setdefault('measures',{})
+    if req.name not in measures:raise HTTPException(404,'Measure not found')
+    reference=re.compile(r"(?<![\w'])\["+re.escape(req.name)+r'\]',re.I)
+    users=[name for name,expr in measures.items() if name!=req.name and isinstance(expr,str) and reference.search(re.sub(r'"(?:[^"]|"")*"','""',expr.partition('=')[2]))]
+    if users:raise HTTPException(409,f"'{req.name}' is used by: {', '.join(users)}. Update those measures first.")
+    measures.pop(req.name)
+    for holder in (model.get('measureDefinitions'),(model.get('semanticCatalog') or {}).get('measures')):
+        if isinstance(holder,dict):holder.pop(req.name,None)
+    store.save_project(p);clear_cache();store.log('measure.delete',{'name':req.name})
+    return {'ok':True,'name':req.name,'measureCount':len(measures),'project':p}
+
 @app.post('/api/v1/transform/add-source')
 def add_transform_source(req:AddTransformSourceReq):
     p=project();meta=next((x for x in demo_metadata() if x['name']==req.physicalTable),None)

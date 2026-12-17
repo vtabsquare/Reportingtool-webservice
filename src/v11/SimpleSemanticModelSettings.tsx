@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
+import { CLOUD_CONNECTOR_TYPES, CONNECTOR_FORMS, ConnectorFields, connectorPayload, connectorType, initialConnectorState, missingConnectorFields } from './connectorForms';
 
 type Bridge={id:string;name:string;machine_name:string;status:string;last_heartbeat?:string;version?:string;enabled:boolean};
 type Connection={id:string;name:string;source_type:string;status?:string;last_error?:string;last_tested_at?:string;gateway_id?:string;connection_config?:any;table_mappings?:any[]};
@@ -9,9 +10,9 @@ type Source={id:string;name:string;type:string;mode:string;configuration:any;tab
 
 const canManage=(role:string)=>['Admin','Member','Contributor','Owner','Co-Owner'].includes(role);
 const when=(value?:string)=>value?new Date(value).toLocaleString():'Never';
-const normalType=(value:any)=>{const key=String(value||'').toLowerCase();if(key.includes('postgres'))return'postgresql';if(key.includes('sqlserver')||key.includes('sql_server')||key.includes('mssql'))return'sqlserver';if(key.includes('mysql'))return'mysql';if(key.includes('snowflake'))return'snowflake';if(key.includes('sheet'))return'google_sheets';return key||'unknown'};
-const typeLabel=(value:string)=>({postgresql:'PostgreSQL',sqlserver:'SQL Server',mysql:'MySQL',snowflake:'Snowflake',google_sheets:'Google Sheets',rest:'REST API'} as any)[normalType(value)]||value||'Source';
-const sourceKey=(source:Source)=>`${normalType(source.type)}|${source.configuration?.account||source.configuration?.host||source.configuration?.server||source.configuration?.url||''}|${source.configuration?.database||''}|${source.configuration?.warehouse||''}`;
+const normalType=(value:any)=>{const key=String(value||'').toLowerCase();if(key.includes('postgres'))return'postgresql';if(key.includes('sqlserver')||key.includes('sql_server')||key.includes('mssql'))return'sqlserver';if(key.includes('mysql'))return'mysql';if(key.includes('snowflake'))return'snowflake';if(key.includes('sheet'))return'google_sheets';return connectorType(key)||'unknown'};
+const typeLabel=(value:string)=>({postgresql:'PostgreSQL',sqlserver:'SQL Server',mysql:'MySQL',snowflake:'Snowflake',google_sheets:'Google Sheets',rest:'REST API'} as any)[normalType(value)]||CONNECTOR_FORMS[normalType(value)]?.label||value||'Source';
+const sourceKey=(source:Source)=>`${normalType(source.type)}|${source.configuration?.account||source.configuration?.host||source.configuration?.server||source.configuration?.serverHostname||source.configuration?.projectId||source.configuration?.url||source.configuration?.baseUrl||''}|${source.configuration?.database||source.configuration?.serviceName||source.configuration?.catalog||source.configuration?.dataset||source.configuration?.relativePath||''}|${source.configuration?.warehouse||source.configuration?.httpPath||''}|${source.configuration?.catalog?source.configuration?.schema||'':''}`;
 const schedulePreset=(schedule:any)=>{const label=String(schedule?.interval_label||'').toLowerCase(),cron=String(schedule?.cron_expr||'');if(label.includes('hour')||cron==='0 * * * *')return'hourly';if(label.includes('week')||/\s[1-7]$/.test(cron))return'weekly';return'daily'};
 const scheduleTime=(schedule:any)=>{const parts=String(schedule?.cron_expr||'0 6 * * *').trim().split(/\s+/);return `${String(Number(parts[1])||0).padStart(2,'0')}:${String(Number(parts[0])||0).padStart(2,'0')}`};
 const cronFor=(preset:string,time:string)=>{const[hour,minute]=time.split(':').map(Number);if(preset==='hourly')return'0 * * * *';if(preset==='weekly')return`${minute||0} ${hour||0} * * 1`;return`${minute||0} ${hour||0} * * *`};
@@ -37,17 +38,26 @@ export default function SimpleSemanticModelSettings({model,runtime,role,onReload
   useEffect(()=>{void loadBridges()},[model.id,model.workspace_id]);
   const saveBridge=async()=>{setBusy(true);setError('');setMessage('');try{const result=await api<any>(`/service/semantic-models/${model.id}/data-bridge`,{method:'PUT',body:JSON.stringify({bridgeId})});setBinding(result);setMessage(bridgeId?'Desktop Data Bridge connected to this Unified Data Model.':'Data Bridge mapping removed.');await loadBridges()}catch(e:any){setError(e?.message||String(e));setBusy(false)}};
   const runRefresh=async()=>{setRefreshBusy(true);setError('');setMessage('');try{const queued=await api<any>(`/service/semantic-models/${model.id}/bridge-refresh`,{method:'POST'});const jobId=queued.job_id;if(!jobId)throw new Error('Services did not return a refresh job.');setRefreshState({status:'queued'});for(let attempt=0;attempt<90;attempt++){await new Promise(resolve=>setTimeout(resolve,2000));const state=await api<any>(`/service/semantic-models/${model.id}/bridge-refresh/${jobId}`);setRefreshState(state);if(state.status==='succeeded'){setMessage(`Refresh completed. ${Number(state.result?.rows||0).toLocaleString()} rows loaded.`);await onReload();return}if(state.status==='failed')throw new Error(state.error_message||'Data Bridge refresh failed.')}throw new Error('Refresh is still running. You can close this window and check Refresh History later.')}catch(e:any){setError(e?.message||String(e))}finally{setRefreshBusy(false)}};
-  const connectionFor=(source:Source)=>runtime.connections.find(c=>(c.name&&c.name===source.name)||normalType(c.source_type)===normalType(source.type));
+  // Two sources can share a type (for example, two Databricks catalogs), so match
+  // the mapped tables first, then the name, and the type alone only when unclaimed.
+  const tablesOf=(source:Source)=>new Set((source.tables||[]).map((t:any)=>String(t.modelTable||t.table||t.name||'').trim()).filter(Boolean));
+  const connectionFor=(source:Source)=>{
+    const sameType=runtime.connections.filter(c=>normalType(c.source_type)===normalType(source.type));
+    const mapsTable=(c:Connection,s:Source)=>{const names=tablesOf(s);return(c.table_mappings||[]).some((m:any)=>names.has(String(m?.table||'').trim()))};
+    return sameType.find(c=>mapsTable(c,source))||runtime.connections.find(c=>c.name&&c.name===source.name&&c.source_type!=='managed_file')
+      ||sameType.find(c=>!sources.some(other=>other!==source&&(other.name===c.name||mapsTable(c,other))));
+  };
   const boundBridge:Bridge|null=binding?.bridge||bridges.find(b=>b.id===binding?.bridge_id)||null;
   const bridgeOnline=boundBridge?.status==='online';
-  const allCloud=sources.length>0&&sources.every(s=>['google_sheets','rest','odata','graphql','sharepoint','onedrive','google_drive','azure_blob','adls_gen2','s3','gcs','salesforce','dynamics365','servicenow','jira','github'].includes(normalType(s.type)));
+  const allCloud=sources.length>0&&sources.every(s=>['google_sheets','rest','odata','graphql','sharepoint','onedrive','google_drive','azure_blob','adls_gen2','s3','gcs','salesforce','dynamics365','servicenow','jira','github',...CLOUD_CONNECTOR_TYPES].includes(normalType(s.type)));
+  const direct=sources.length>0&&sources.every(s=>connectionFor(s)?.status==='connected');
   const cloudReady=allCloud&&sources.every(s=>connectionFor(s)?.status==='connected');
   const canRefresh=sources.length>0&&(cloudReady||bridgeOnline||runtime.readiness?.refresh_ready===true);
   const saveSchedule=async()=>{if(!canRefresh)return;setScheduleBusy(true);setError('');setMessage('');try{const labels:any={hourly:'Hourly',daily:`Daily at ${schedule.time}`,weekly:`Weekly on Monday at ${schedule.time}`};await api(`/service/semantic-models/${model.id}/schedule`,{method:'PUT',body:JSON.stringify({enabled:schedule.enabled,cron_expr:cronFor(schedule.preset,schedule.time),interval_label:labels[schedule.preset],timezone:schedule.timezone,notify_on_failure:schedule.notify_on_failure,notify_on_success:schedule.notify_on_success,notification_channels:['in_app','email'],retry_count:schedule.retry_count,retry_interval_minutes:schedule.retry_interval_minutes,timeout_minutes:schedule.timeout_minutes})});setMessage(schedule.enabled?'Scheduled refresh saved and activated.':'Scheduled refresh saved in paused state.');await onReload()}catch(e:any){setError(e?.message||String(e))}finally{setScheduleBusy(false)}};
   return <div className="pbi-settings-wrap" style={{maxWidth:900}}><h2 style={{marginTop:0}}>Unified Data Model Settings</h2><p style={hint}>Only data connectivity and refresh settings are shown here. Model tables and published snapshot versions remain part of the Unified Data Model, not connection settings.</p>{error&&<Notice error>{error}</Notice>}{message&&<Notice>{message}</Notice>}
     <Section title="1. Data sources"><p style={hint}>Each original database or cloud endpoint appears once, even when it supplies multiple model tables.</p>{sources.length?<div className="pbi-source-grid" style={sourceGrid}><b>Source</b><b>Type</b><b>Mode</b><b>Status</b><span/>{sources.map(source=>{const connection=connectionFor(source);const local=/^(localhost|127\.0\.0\.1|::1)$/i.test(String(source.configuration?.host||source.configuration?.server||''));const status=connection?.status==='connected'?'Connected':local&&bridgeOnline?'Bridge online':'Setup required';return <div key={source.id} style={{display:'contents'}}><span><b style={{display:'block'}}>{source.name}</b>{source.configuration?.database&&<small style={hint}>{source.configuration.database}</small>}</span><span>{typeLabel(source.type)}</span><span>{source.mode}</span><span style={{color:status==='Connected'||status==='Bridge online'?'#166534':'#b45309',fontWeight:700}}>{status}</span><button disabled={!canManage(role)||local} style={link} onClick={()=>setEditing(source)}>{local?'Uses Data Bridge':connection?'Edit':'Configure'}</button></div>})}</div>:<Empty text="This published model contains imported data but no source identity. It was created before PostgreSQL source metadata was retained. In Desktop, reconnect to PostgreSQL, reimport the report tables once, save, and republish. The password remains local; Services will then show one PostgreSQL source entry."/>}</Section>
     <Section title="2. Desktop Data Bridge"><p style={hint}>Use this only for localhost or private-network sources. Open Desktop Settings → Data Bridge on the database computer, select this workspace, and connect it.</p><div className="pbi-bridge-card" style={bridgeCard}><div><b>{boundBridge?.name||'No bridge selected'}</b><small>{boundBridge?`${boundBridge.machine_name} · ${boundBridge.status} · Last seen ${when(boundBridge.last_heartbeat)}`:'Select an online Desktop bridge below and save it.'}</small></div><span className={`pbi-bridge-status-pill ${bridgeOnline?'online':'offline'}`} style={{...statusPill,background:bridgeOnline?'var(--svc-status-bg, #dcfce7)':'var(--svc-surface-3, #f1f5f9)',color:bridgeOnline?'var(--svc-status-color, #166534)':'var(--svc-muted, #64748b)'}}>{bridgeOnline?'Online':boundBridge?'Offline':'Not selected'}</span></div><div style={{display:'flex',gap:9,alignItems:'end'}}><label style={{...label,flex:1}}>Available bridge<select className="pbi-settings-control" value={bridgeId} disabled={!canManage(role)||busy} onChange={e=>setBridgeId(e.target.value)} style={control}><option value="">No bridge</option>{bridges.map(bridge=><option key={bridge.id} value={bridge.id} disabled={bridge.status!=='online'}>{bridge.name} · {bridge.machine_name} · {bridge.status}</option>)}</select></label><button disabled={!canManage(role)||busy||bridgeId===String(binding?.bridge_id||'')||(!!bridgeId&&bridges.find(b=>b.id===bridgeId)?.status!=='online')} className="pbi-settings-btn-primary" style={primary} onClick={()=>void saveBridge()}>{busy?'Checking…':'Save bridge'}</button><button disabled={busy} className="pbi-settings-btn-secondary" style={secondary} onClick={()=>void loadBridges()}>Refresh status</button></div>{!bridges.length&&<Empty text="No Desktop Data Bridge is registered in this workspace."/>}</Section>
-    <Section title="3. Refresh"><p style={hint}>{allCloud?'Cloud data sources (such as Google Sheets) are refreshed directly by Services in the cloud.':'Refresh requests are executed on the selected Desktop Data Bridge. Database credentials remain protected on that computer and are never returned to Services.'}</p>{canRefresh?<div className="pbi-settings-ready" style={ready}><span>Ready for manual refresh{refreshState?.status?` · ${refreshState.status}`:''}</span><button disabled={refreshBusy} className="pbi-settings-btn-primary" style={primary} onClick={()=>void runRefresh()}>{refreshBusy?'Refreshing…':'Refresh now'}</button></div>:<div className="pbi-settings-warning" style={warning}><b>Refresh is not ready.</b><span>{!sources.length?'Republish from the updated Desktop so the Unified Data Model includes its source identity.':allCloud?'Configure and connect all cloud data sources above.':!boundBridge?'Select and save a Desktop Data Bridge.':'Open VTAB Desktop and wait for the bridge to become Online.'}</span></div>}
+    <Section title="3. Refresh"><p style={hint}>{allCloud?'Cloud data sources (such as Google Sheets) are refreshed directly by Services in the cloud.':direct?'These sources are refreshed directly by Services with the encrypted credentials saved above. No Data Bridge is needed.':'Refresh requests are executed on the selected Desktop Data Bridge. Database credentials remain protected on that computer and are never returned to Services.'}</p>{canRefresh?<div className="pbi-settings-ready" style={ready}><span>Ready for manual refresh{refreshState?.status?` · ${refreshState.status}`:''}</span><button disabled={refreshBusy} className="pbi-settings-btn-primary" style={primary} onClick={()=>void runRefresh()}>{refreshBusy?'Refreshing…':'Refresh now'}</button></div>:<div className="pbi-settings-warning" style={warning}><b>Refresh is not ready.</b><span>{!sources.length?'Republish from the updated Desktop so the Unified Data Model includes its source identity.':allCloud?'Configure and connect all cloud data sources above.':!boundBridge?'Configure every data source above, or select and save a Desktop Data Bridge for private databases.':'Open VTAB Desktop and wait for the bridge to become Online.'}</span></div>}
       <div className="pbi-settings-tip" style={{marginTop:12,padding:'10px 14px',background:'var(--svc-success-bg, #f0fdf4)',border:'1px solid var(--svc-success-border, #bbf7d0)',borderRadius:8,display:'flex',alignItems:'center',gap:8}}>
         <span style={{color:'var(--svc-success-title, #166534)',fontWeight:600,fontSize:13}}>✓ Durable refresh notifications</span>
         <span style={{color:'var(--svc-success-text, #15803d)',fontSize:12}}>— In-app and email delivery follows the schedule choices below and the configured email provider.</span>
@@ -75,6 +85,7 @@ function extractSheetName(item: any, fallback = ''): string {
 function DirectConnectionDialog({modelId,source,current,onClose,onSaved}:{modelId:string;source:Source;current?:Connection;onClose:()=>void;onSaved:()=>Promise<void>}){
   const isGoogleSheets = normalType(source.type) === 'google_sheets';
   const isSnowflake = normalType(source.type) === 'snowflake';
+  const platformType = CONNECTOR_FORMS[normalType(source.type)] ? normalType(source.type) : '';
   const sourceTables = (source.tables && source.tables.length > 0) ? source.tables : [{ modelTable: source.name }];
   const existingMap = new Map((current?.table_mappings || []).map((m: any) => [String(m?.table || '').trim(), m]));
   const manifestSheets = sourceTables.map((item: any) => extractSheetName(item)).filter(Boolean);
@@ -123,9 +134,10 @@ function DirectConnectionDialog({modelId,source,current,onClose,onSaved}:{modelI
     role: source.configuration?.role || current?.connection_config?.role || '',
     authenticator: current?.connection_config?.authenticator || source.configuration?.authenticator || 'snowflake',
   };
-  const [form, setForm] = useState<any>(initial), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [form, setForm] = useState<any>(() => platformType ? initialConnectorState(platformType, source.configuration, sourceTables, current) : initial), [busy, setBusy] = useState(false), [error, setError] = useState('');
 
   const payload = () => {
+    if (platformType) return connectorPayload(platformType, String(source.type).toLowerCase(), source.name, form, current);
     if (isGoogleSheets) {
       const cleanUrl = String(form.url || '').trim();
       const mappings = (form.sheetMappings && form.sheetMappings.length > 0)
@@ -231,7 +243,10 @@ function DirectConnectionDialog({modelId,source,current,onClose,onSaved}:{modelI
     }
   };
 
-  const canSave = isGoogleSheets
+  const missing = platformType ? missingConnectorFields(platformType, form, current) : [];
+  const canSave = platformType
+    ? !missing.length
+    : isGoogleSheets
     ? Boolean(String(form.url || '').trim())
     : isSnowflake
     ? Boolean(form.account && form.warehouse && form.database && form.username && (current || form.password))
@@ -244,14 +259,18 @@ function DirectConnectionDialog({modelId,source,current,onClose,onSaved}:{modelI
           {current ? 'Edit' : 'Configure'} {source.name}
         </h3>
         <p style={hint}>
-          {isGoogleSheets
+          {platformType
+            ? CONNECTOR_FORMS[platformType].hint
+            : isGoogleSheets
             ? 'Connect directly to Google Sheets for automated data refresh. Ensure sharing access is set to "Anyone with the link can view".'
             : isSnowflake
             ? 'Use a Snowflake password or a Snowflake-issued OAuth access token for unattended service refresh. Interactive Google/Microsoft browser login remains a Desktop/Data Bridge flow.'
             : 'This direct connection is tested by Services. Use Desktop Data Bridge instead when the host is localhost or private.'}
         </p>
         {error && <Notice error>{error}</Notice>}
-        {isGoogleSheets ? (
+        {platformType ? (
+          <ConnectorFields type={platformType} state={form} current={current} onChange={setForm} styles={{ label, control, grid: formGrid }} />
+        ) : isGoogleSheets ? (
           <div style={{ display: 'grid', gap: 12 }}>
             <Field
               label="Google Sheets URL"
@@ -339,6 +358,7 @@ function DirectConnectionDialog({modelId,source,current,onClose,onSaved}:{modelI
             </label>
           </div>
         )}
+        {!!missing.length && <p style={{ ...hint, margin: '14px 0 0' }}>Still needed: {missing.join(', ')}.</p>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>
           <button onClick={onClose} className="pbi-settings-btn-secondary" style={secondary}>
             Cancel
@@ -377,5 +397,5 @@ const link:React.CSSProperties={border:0,background:'transparent',color:'var(--s
 const ready:React.CSSProperties={display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,padding:12,border:'1px solid var(--svc-success-border, #bbf7d0)',background:'var(--svc-success-bg, #f0fdf4)',color:'var(--svc-success-text, #166534)',borderRadius:7,fontSize:12,fontWeight:800};
 const warning:React.CSSProperties={display:'grid',gap:4,padding:12,border:'1px solid var(--svc-warning-border, #fde68a)',background:'var(--svc-warning-bg, #fffbeb)',color:'var(--svc-warning-text, #92400e)',borderRadius:7,fontSize:12};
 const backdrop:React.CSSProperties={position:'fixed',inset:0,zIndex:1500,background:'rgba(15,23,42,.6)',display:'grid',placeItems:'center',padding:20};
-const dialog:React.CSSProperties={width:'min(650px,95vw)',background:'var(--svc-surface, #fff)',color:'var(--svc-text, inherit)',borderRadius:10,padding:22,boxShadow:'0 24px 60px rgba(15,23,42,.3)'};
+const dialog:React.CSSProperties={width:'min(650px,95vw)',maxHeight:'90vh',overflowY:'auto',background:'var(--svc-surface, #fff)',color:'var(--svc-text, inherit)',borderRadius:10,padding:22,boxShadow:'0 24px 60px rgba(15,23,42,.3)'};
 const formGrid:React.CSSProperties={display:'grid',gridTemplateColumns:'1fr 1fr',gap:12};

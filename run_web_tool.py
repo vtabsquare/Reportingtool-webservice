@@ -190,7 +190,7 @@ def source_version() -> str:
         raise SetupError(f"Could not read the Web Tool version from package.json: {error}")
 
 
-def wait_for_api(url: str, process: subprocess.Popen, expected_version: str, timeout: float = 45) -> None:
+def wait_for_api(url: str, process: subprocess.Popen, expected_version: str, timeout: float = 90) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if process.poll() is not None:

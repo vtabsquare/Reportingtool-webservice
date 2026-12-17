@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 
 from .credential_vault import decrypt_credentials
-from .connectors import _database_connect, _safe_select
+from .connectors import FILE_SOURCE_TYPES, NATIVE_FRAME_FAMILIES, WEB_SOURCE_TYPES, _database_connect, _database_family, _safe_select, read_cloud_frame, read_database_frame, resolve_source_url
 
 
 def utc_now() -> str:
@@ -80,6 +80,13 @@ def source_frame(source_type: str, credentials: dict, mapping: dict) -> pd.DataF
         if isinstance(data, dict):
             data = data.get("value") or data.get("items") or data.get("data") or [data]
         return pd.json_normalize(data)
+    if source_type in WEB_SOURCE_TYPES | FILE_SOURCE_TYPES:
+        # Read in memory: the worker stores its own validated snapshot, so it
+        # must not write to the shared local table catalog.
+        options = {**credentials, **{key: mapping[key] for key in ("sheet", "recordPath", "record_path") if mapping.get(key)}}
+        return read_cloud_frame(source_type, resolve_source_url(mapping.get("url"), credentials.get("url")), None, options)
+    if _database_family(source_type) in NATIVE_FRAME_FAMILIES:
+        return read_database_frame(source_type, credentials, str(mapping.get("query") or ""))
     query = _safe_select(str(mapping.get("query") or ""))
     connection = _database_connect(source_type, credentials)
     try:

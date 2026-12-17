@@ -138,6 +138,9 @@ def _parquet_path(table:str)->Path:
     safe=''.join(c if c.isalnum() or c=='_' else '_' for c in table).strip('_') or 'Table'
     return COLUMNAR/(safe[:100]+'.parquet')
 
+def parquet_path(table:str)->Path:
+    return _parquet_path(table)
+
 def _create_view(con,table:str,path:Path):
     q='"'+table.replace('"','""')+'"'
     con.execute(f"CREATE OR REPLACE VIEW {q} AS SELECT * FROM read_parquet({_path_sql(path)})")
@@ -174,6 +177,21 @@ def write_dataframe(df:pd.DataFrame,table:str,source_bytes:int|None=None,kind='m
             con.close()
     _record(table,rows,source_bytes,path.stat().st_size,path,kind)
     return rows
+
+def promote_staged_table(staged:str,target:str):
+    """Activate a fully loaded staged table; target survives any earlier failure."""
+    source,destination=_parquet_path(staged),_parquet_path(target)
+    if not source.is_file():raise ValueError(f"Staged table '{staged}' was not found.")
+    with _LOCK:
+        entry=dict((_load_catalog().get('tables',{}) or {}).get(staged) or {})
+        os.replace(source,destination)
+        con=connect()
+        try:
+            con.execute('DROP VIEW IF EXISTS "'+staged.replace('"','""')+'"')
+            _create_view(con,target,destination)
+        finally:con.close()
+        _record(target,int(entry.get('rows') or 0),entry.get('sourceBytes'),destination.stat().st_size,destination,entry.get('kind') or 'managed')
+        cat=_load_catalog();cat.get('tables',{}).pop(staged,None);_save_catalog(cat)
 
 def import_path(path:Path,table:str,source_bytes:int|None=None):
     ext=path.suffix.lower()

@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .storage import DATA, Store
+from .storage import DATA, Store, strip_project_secrets
 from .local_engine import CATALOG, import_path, ensure_analytics_ready, _load_catalog
 from .version import PRODUCT_VERSION
 
@@ -131,7 +131,9 @@ def export_package(project: dict, extension: str) -> tuple[Path, str]:
     kind = FORMATS[extension]
     include_project = extension in ('.vtabapp', '.vtabpkg')
     include_data = extension in ('.vtabpkg', '.vtabdata')
-    safe_project = _scrub_secrets(copy.deepcopy(project)) if include_project else None
+    # Nested connection secrets (Mongo URIs, bearer tokens, Web headers) go first;
+    # the generic scrub then covers secret-looking keys elsewhere in the project.
+    safe_project = _scrub_secrets(strip_project_secrets(copy.deepcopy(project))) if include_project else None
     tables = _table_entries(project, data_only=(extension == '.vtabdata')) if include_data else []
 
     base_name = ((project.get('report') or {}).get('name') or project.get('name') or 'VTAB_Application').strip()

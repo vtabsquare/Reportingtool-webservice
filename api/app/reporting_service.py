@@ -281,7 +281,8 @@ def prepare_report_snapshot(project: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(column, dict) or not str(column.get("field") or "").strip():
                 raise ServiceValidationError(f"Paginated report {index} contains an invalid table column.")
 
-    clean = _sanitize(copy.deepcopy(project))
+    from .storage import strip_project_secrets
+    clean = _sanitize(strip_project_secrets(copy.deepcopy(project)))
     for k in ("report_json", "model_json", "transform_json", "security_json"):
         clean.pop(k, None)
     _optimize_report_images(clean)

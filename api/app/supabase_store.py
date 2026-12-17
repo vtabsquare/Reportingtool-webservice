@@ -1110,13 +1110,89 @@ def get_semantic_model_runtime(semantic_model_id: str, user_id: str) -> dict:
         'workspace_id': model['workspace_id'],
         'report_id': model.get('report_id'),
         'source_manifest': enrich_source_manifest(definition),
-        'connections': connections, 'gateways': gateways, 'schedule': schedule,
+        'connections': [_browser_safe_connection(row) for row in connections], 'gateways': gateways, 'schedule': schedule,
         'parameters': list(parameter_map.values()), 'readiness': readiness,
     }
 
 
+_NEW_CONNECTION_TYPES = frozenset({
+    'supabase', 'supabase_db', 'oracle', 'oracledb', 'databricks', 'bigquery', 'mongodb',
+    'web', 'web_api', 'azure_blob', 'adls_gen2', 's3', 'aws_s3', 'gcs',
+})
+
+
+def _authentication_method(value: str | None, source_type: str) -> str:
+    """Return a value the semantic_model_connections check constraint accepts."""
+    value = str(value or '').strip().lower()
+    if value in ('database', 'basic', 'windows', 'anonymous', 'api_key', 'oauth2'):
+        return value
+    if 'token' in value or 'oauth' in value:
+        return 'oauth2'
+    return 'api_key' if source_type in ('rest', 'web_api') and not value else 'database'
+
+
+def resolve_connection_secrets(payload: dict, existing: dict | None) -> tuple[dict, dict]:
+    """Split a submitted connection into browser-safe settings and credentials.
+
+    A credential left blank keeps its stored value. Any setting that contains a
+    secret (a signed URL, query parameters with a key) is stored whole with the
+    encrypted credentials, and only its cleaned form stays in the settings.
+    """
+    from .credential_vault import decrypt_credentials
+    from .storage import _is_secret_key, strip_sensitive_config
+
+    submitted = payload.get('connection_config') or {}
+    safe = strip_sensitive_config(submitted)
+    fresh = {key: value for key, value in submitted.items() if value not in ('', None, {}, []) and safe.get(key) != value}
+    fresh.update({key: value for key, value in (payload.get('credentials') or {}).items() if value not in ('', None, {}, [])})
+    if not existing or str(existing.get('source_type') or '').lower() != str(payload.get('source_type') or '').strip().lower():
+        return safe, fresh
+
+    previous_config = existing.get('connection_config') or {}
+    if isinstance(previous_config, str):
+        previous_config = json.loads(previous_config or '{}')
+    cleaned = strip_sensitive_config(previous_config)
+    stored = {key: value for key, value in previous_config.items() if value not in ('', None, {}, []) and cleaned.get(key) != value}
+    try:
+        stored.update(decrypt_credentials(existing.get('credentials_enc')))
+    except Exception:
+        if not fresh:
+            raise
+    # Changing the server must not send the old secret to the new address.
+    if str(payload.get('source_type') or '').lower() in _NEW_CONNECTION_TYPES:
+        from urllib.parse import urlsplit
+        def endpoint(config: dict) -> tuple:
+            url = urlsplit(str(config.get('url') or config.get('baseUrl') or ''))
+            return (str(config.get('serverHostname') or config.get('host') or config.get('server') or '').strip().lower(), url.scheme, url.netloc.lower())
+        if endpoint(safe) != endpoint(cleaned):
+            return safe, fresh
+    for key in payload.get('clear_credentials') or []:
+        stored.pop(str(key), None)
+    for key in list(stored):
+        # A hoisted setting (not itself a secret) is stale once it was edited.
+        if not _is_secret_key(key) and key in safe and strip_sensitive_config({key: stored[key]}).get(key) != safe[key]:
+            stored.pop(key)
+    return safe, {**stored, **fresh}
+
+
+def _browser_safe_connection(row: dict) -> dict:
+    """Remove secrets that older rows may still hold in their visible settings."""
+    from .storage import _clean_url, strip_sensitive_config
+    result = {key: value for key, value in row.items() if key != 'credentials_enc'}
+    config = result.get('connection_config') or {}
+    if isinstance(config, str):
+        config = json.loads(config or '{}')
+    result['connection_config'] = strip_sensitive_config(config)
+    result['table_mappings'] = [
+        {**item, 'url': _clean_url(str(item['url']))} if isinstance(item, dict) and item.get('url') else item
+        for item in (result.get('table_mappings') or [])
+    ]
+    return result
+
+
 def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_id: str) -> dict:
     from .reporting_service import _extract_sheet_name
+    from .storage import _clean_url
     sb = _admin_client()
     model = _semantic_model_manager(sb, semantic_model_id, user_id)
     name = str(payload.get('name') or '').strip()
@@ -1124,7 +1200,12 @@ def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_i
     if not name or not source_type:
         raise ValueError('Connection name and data source type are required.')
     connection_id = str(payload.get('id') or '').strip()
-    credentials = {key: value for key, value in (payload.get('credentials') or {}).items() if value not in ('', None)}
+    existing = []
+    if connection_id:
+        existing = sb.table('semantic_model_connections').select('id,semantic_model_id,source_type,connection_config,credentials_enc').eq('id', connection_id).limit(1).execute().data or []
+        if not existing or str(existing[0].get('semantic_model_id')) != semantic_model_id:
+            raise ValueError('Connection not found.')
+    connection_config, credentials = resolve_connection_secrets(payload, existing[0] if existing else None)
     mappings = []
     for raw_item in (payload.get('table_mappings') or []):
         item = dict(raw_item) if isinstance(raw_item, dict) else {}
@@ -1132,6 +1213,8 @@ def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_i
             inferred_sheet = _extract_sheet_name(item)
             if inferred_sheet:
                 item['sheet'] = inferred_sheet
+        if item.get('url'):
+            item['url'] = _clean_url(str(item['url']))
         mappings.append(item)
     mapped_names = [str(item.get('table') or '').strip() for item in mappings]
     if any(not value for value in mapped_names) or len(mapped_names) != len(set(mapped_names)):
@@ -1146,10 +1229,10 @@ def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_i
     values = {
         'semantic_model_id': semantic_model_id, 'workspace_id': model['workspace_id'],
         'name': name, 'source_type': source_type,
-        'connection_config': payload.get('connection_config') or {},
+        'connection_config': connection_config,
         'table_mappings': mappings,
         'gateway_id': gateway_id,
-        'authentication_method': payload.get('authentication_method') or ('api_key' if source_type == 'rest' else 'database'),
+        'authentication_method': _authentication_method(payload.get('authentication_method'), source_type),
         'privacy_level': payload.get('privacy_level') or 'organizational',
         'encrypted_transport': bool(payload.get('encrypted_transport', True)),
         'status': 'connected', 'last_tested_at': payload.get('tested_at'),
@@ -1158,9 +1241,6 @@ def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_i
     if credentials or not connection_id:
         values['credentials_enc'] = encrypt_credentials(credentials)
     if connection_id:
-        existing = sb.table('semantic_model_connections').select('id,semantic_model_id').eq('id', connection_id).limit(1).execute().data or []
-        if not existing or str(existing[0].get('semantic_model_id')) != semantic_model_id:
-            raise ValueError('Connection not found.')
         values.pop('created_by', None)
         if not credentials:
             values.pop('credentials_enc', None)
@@ -1181,9 +1261,7 @@ def save_semantic_model_connection(semantic_model_id: str, payload: dict, user_i
             revised = [item for item in old if str(item.get('table') or '').strip() not in claimed]
             if revised != old:
                 sb.table('semantic_model_connections').update({'table_mappings': revised}).eq('id', other['id']).execute()
-    result = dict(rows[0]) if rows else values
-    result.pop('credentials_enc', None)
-    return result
+    return _browser_safe_connection(dict(rows[0]) if rows else values)
 
 
 def delete_semantic_model_connection(semantic_model_id: str, connection_id: str, user_id: str) -> dict:

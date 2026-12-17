@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { BarChart2, Database, FileText, MoreHorizontal, Plus, FolderPlus, Upload, Search, RefreshCw, Share2, Users } from 'lucide-react';
 import { api } from '../api';
 import SimpleSemanticModelSettings from './SimpleSemanticModelSettings';
+import { CLOUD_CONNECTOR_TYPES, CONNECTOR_FORMS, connectorType } from './connectorForms';
 import RlsSecurityPanel from './RlsSecurityPanel';
 import FabricModelView from './FabricModelView';
 
@@ -24,7 +25,8 @@ const CLOUD_SOURCE_TYPES = new Set([
   'google_sheets', 'rest', 'odata', 'graphql',
   'sharepoint', 'onedrive', 'google_drive',
   'azure_blob', 'adls_gen2', 's3', 'gcs',
-  'salesforce', 'dynamics365', 'servicenow', 'jira', 'github'
+  'salesforce', 'dynamics365', 'servicenow', 'jira', 'github',
+  ...CLOUD_CONNECTOR_TYPES
 ]);
 const cleanSourceType = (value: any) => {
   const key = String(value || '').toLowerCase();
@@ -32,7 +34,7 @@ const cleanSourceType = (value: any) => {
   if (key.includes('sqlserver') || key.includes('sql_server') || key.includes('mssql')) return 'sqlserver';
   if (key.includes('mysql')) return 'mysql';
   if (key.includes('sheet')) return 'google_sheets';
-  return key || 'unknown';
+  return connectorType(key) || 'unknown';
 };
 
 export default function SemanticModelService({workspace,reports,onOpenReport,onReportSettings,onShareReport,onDeleteReport,onNewItem,otherWorkspaces,onSelectWorkspace,onRefreshSuccess}:Props){
@@ -83,7 +85,7 @@ export default function SemanticModelService({workspace,reports,onOpenReport,onR
             !sources.length
               ? ['Republish from the updated Desktop to include source identity.']
               : allCloud
-              ? (rt.readiness?.blockers?.length ? rt.readiness.blockers : ['Configure and connect Google Sheets data source.'])
+              ? (rt.readiness?.blockers?.length ? rt.readiness.blockers : ['Configure and connect every cloud data source.'])
               : bridgeReady
               ? []
               : ['Connect an online Desktop Data Bridge or configure a direct connection.']
@@ -545,7 +547,7 @@ function Check({caption,checked,onChange}:{caption:string;checked:boolean;onChan
 function Empty({text}:{text:string}){return <div style={{padding:12,border:'1px solid #e5e7eb',borderRadius:7,background:'#f8fafc',fontSize:12,color:'#64748b'}}>{text}</div>}
 function Menu({label,onClick,danger=false,disabled=false,title=''}:{label:string;onClick:()=>void;danger?:boolean;disabled?:boolean;title?:string}){return <button title={title} disabled={disabled} onClick={onClick} style={{display:'block',width:'100%',border:0,background:'transparent',padding:'9px 11px',textAlign:'left',cursor:disabled?'not-allowed':'pointer',fontSize:13,color:disabled?'#9ca3af':danger?'#b91c1c':'var(--pbi-text, #202124)'}}>{label}</button>}
 function Divider(){return <div style={{height:1,background:'#e5e7eb',margin:'4px 0'}}/>} function Stats({values}:{values:Array<[number,string]>}){return <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:10,marginBottom:22}}>{values.map(([v,l])=><div key={l} style={{padding:14,border:'1px solid #e5e7eb',borderRadius:8}}><b style={{fontSize:22,display:'block'}}>{v}</b><small>{l}</small></div>)}</div>}
-const sourceLabel=(v?:string)=>({sqlserver:'SQL Server',postgresql:'PostgreSQL',mysql:'MySQL',mariadb:'MariaDB',rest:'REST API',managed_file:'Published Data',google_sheets:'Google Sheets'} as any)[v||'']||v||'Unknown';const statusLabel=(v?:string)=>String(v||'not_configured').split('_').map(x=>x[0]?.toUpperCase()+x.slice(1)).join(' ');const sourceAccess=(c:Connection)=>c.source_type==='managed_file'?'Snapshot':!c.id?'Not Configured':c.gateway_id?'Gateway':'Direct';
+const sourceLabel=(v?:string)=>({sqlserver:'SQL Server',postgresql:'PostgreSQL',mysql:'MySQL',mariadb:'MariaDB',rest:'REST API',managed_file:'Published Data',google_sheets:'Google Sheets'} as any)[v||'']||CONNECTOR_FORMS[connectorType(v)]?.label||v||'Unknown';const statusLabel=(v?:string)=>String(v||'not_configured').split('_').map(x=>x[0]?.toUpperCase()+x.slice(1)).join(' ');const sourceAccess=(c:Connection)=>c.source_type==='managed_file'?'Snapshot':!c.id?'Not Configured':c.gateway_id?'Gateway':'Direct';
 const control:React.CSSProperties={border:'1px solid var(--svc-border, #cbd5e1)',borderRadius:7,padding:'8px 10px',background:'var(--svc-surface-2, #fff)',color:'var(--svc-text, inherit)',fontSize:13};const secondary:React.CSSProperties={border:'1px solid var(--svc-border, #cbd5e1)',borderRadius:7,padding:'8px 11px',background:'var(--svc-surface-3, #fff)',color:'var(--svc-text, inherit)',cursor:'pointer',fontWeight:650};const primary:React.CSSProperties={...secondary,background:'#6d28d9',borderColor:'#6d28d9',color:'#fff'};const errorStyle:React.CSSProperties={padding:12,marginBottom:12,border:'1px solid #fecaca',background:'#fef2f2',color:'#991b1b',borderRadius:8,fontSize:13};const successStyle:React.CSSProperties={padding:12,marginBottom:12,border:'1px solid #bbf7d0',background:'#f0fdf4',color:'#166534',borderRadius:8,fontSize:13};const warningStyle:React.CSSProperties={padding:12,marginBottom:12,border:'1px solid #fde68a',background:'#fffbeb',color:'#92400e',borderRadius:8,fontSize:13};
 const gridHeader:React.CSSProperties={display:'grid',gridTemplateColumns:'minmax(280px,1fr) 110px 150px 120px 180px 50px',padding:'11px 16px',borderBottom:'1px solid var(--svc-border, #e5e7eb)',fontSize:11,fontWeight:800,color:'var(--svc-muted, #64748b)'};const gridRow:React.CSSProperties={position:'relative',display:'grid',gridTemplateColumns:'minmax(280px,1fr) 110px 150px 120px 180px 50px',padding:'12px 16px',borderBottom:'1px solid var(--svc-border-soft, #f1f5f9)',alignItems:'center',fontSize:13,color:'var(--svc-text, #475569)'};const nameButton:React.CSSProperties={display:'flex',alignItems:'center',gap:10,border:0,background:'transparent',textAlign:'left',cursor:'pointer',padding:0,color:'var(--svc-text, #111827)'};const reportIcon:React.CSSProperties={width:28,height:28,border:'1px solid #d1d5db',borderRadius:5,display:'grid',placeItems:'center',color:'#d97706',background:'#fffbeb'};const modelIcon:React.CSSProperties={...reportIcon,color:'#7c3aed',background:'#f5f3ff'};const moreButton:React.CSSProperties={width:34,height:30,border:'none',background:'transparent',fontSize:22,cursor:'pointer',color:'var(--svc-muted, inherit)'};const menuStyle:React.CSSProperties={position:'absolute',right:0,top:34,zIndex:20,width:220,background:'var(--svc-surface, #fff)',color:'var(--svc-text, inherit)',border:'1px solid var(--svc-border, #d1d5db)',borderRadius:7,padding:5,boxShadow:'0 10px 28px rgba(0,0,0,.3)'};
 const paginatedIcon:React.CSSProperties={...reportIcon,color:'#0369a1',background:'#f0f9ff'};

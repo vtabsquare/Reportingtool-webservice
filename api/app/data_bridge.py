@@ -137,14 +137,15 @@ def set_data_bridge_binding(semantic_model_id: str, payload: dict, authorization
 # Cloud-only source types that the server-side RefreshWorker can handle directly.
 # These do NOT require a Desktop Data Bridge agent.
 _CLOUD_SOURCE_TYPES = frozenset({
-    "google_sheets", "rest", "odata", "graphql",
+    "google_sheets", "rest", "web", "web_api", "odata", "graphql",
     "sharepoint", "onedrive", "google_drive",
-    "azure_blob", "adls_gen2", "s3", "gcs",
+    "azure_blob", "adls_gen2", "s3", "aws_s3", "gcs",
     "salesforce", "dynamics365", "servicenow", "jira", "github",
 })
 _SERVICE_REFRESH_TYPES = _CLOUD_SOURCE_TYPES | frozenset({
-    "postgresql", "postgres", "redshift", "sqlserver", "synapse",
+    "postgresql", "postgres", "supabase", "supabase_db", "redshift", "sqlserver", "synapse",
     "fabric_warehouse", "mysql", "mariadb", "snowflake",
+    "oracle", "oracledb", "databricks", "bigquery", "mongodb",
 })
 
 
@@ -325,6 +326,11 @@ def request_bridge_refresh(semantic_model_id: str, authorization: str | None = H
         job_id = (sched_res.get("job") or {}).get("id")
         if not job_id:
             raise HTTPException(503, "Services could not create the durable refresh job.")
+        import os
+        if os.environ.get("VTAB_LOCAL_REFRESH_EXECUTION") == "1":
+            import threading
+            from .refresh_worker import RefreshWorker
+            threading.Thread(target=RefreshWorker().run_once, daemon=True).start()
         return {"ok": True, "job_id": job_id, "status": "queued"}
 
     # ── Desktop Bridge path (database sources) ────────────────────────────────
