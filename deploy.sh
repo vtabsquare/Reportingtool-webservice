@@ -55,8 +55,9 @@ grep -q "^VTAB_WEB_URL=" "$REPO_DIR/web.env" || echo "VTAB_WEB_URL=https://repor
 echo "       web.env updated with VTAB_RELEASE_COMMIT_SHA=${NEW_SHA:0:8}"
 echo ""
 
-echo "[4/5] Recreating backend container with updated env and reloading nginx..."
-# Recreate (not just restart) so the new env-file is loaded
+echo "[4/5] Building backend image with latest requirements and recreating container..."
+docker build -t vtab-reporting-api:latest "$REPO_DIR/api"
+# Recreate (not just restart) so the new env-file and image are loaded
 docker rm -f vtab-reporting-api > /dev/null 2>&1 || true
 sleep 1
 docker run -d --name vtab-reporting-api --restart always -p 8820:8820 \
