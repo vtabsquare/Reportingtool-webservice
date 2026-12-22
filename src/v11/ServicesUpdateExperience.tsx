@@ -81,13 +81,17 @@ export default function ServicesUpdateExperience() {
     if (status && activeStates.has(status.status)) {
       wasBuildingRef.current = true;
       localStorage.setItem('vtab_building_update', '1');
-    } else if (status && wasBuildingRef.current && (status.status === 'completed' || !status.update_available)) {
+    } else if (status && !activeStates.has(status.status) && (!status.update_available || status.status === 'completed' || status.status === 'idle')) {
+      const shouldReload = wasBuildingRef.current;
       wasBuildingRef.current = false;
       localStorage.removeItem('vtab_building_update');
-      // Hard refresh to reload all fresh scripts and assets immediately!
-      setTimeout(() => {
-        window.location.href = window.location.origin + window.location.pathname + '?workspace=1&_v=' + Date.now();
-      }, 1200);
+      setIsBuilding(false);
+      if (shouldReload) {
+        // Hard refresh to reload all fresh scripts and assets immediately!
+        setTimeout(() => {
+          window.location.href = window.location.origin + window.location.pathname + '?workspace=1&_v=' + Date.now();
+        }, 1200);
+      }
     }
   }, [status]);
 

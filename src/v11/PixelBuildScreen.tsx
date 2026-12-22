@@ -22,6 +22,8 @@ export const PixelBuildScreen: React.FC<PixelBuildScreenProps> = ({
   const platformMatrix = isDO ? 'DIGITALOCEAN HOST MATRIX' : 'RENDER MATRIX';
 
   const [secondsElapsed, setSecondsElapsed] = useState(0);
+  const secondsElapsedRef = useRef(0);
+  secondsElapsedRef.current = secondsElapsed;
   const [progress, setProgress] = useState(5);
   const [statusMessage, setStatusMessage] = useState(isDO ? 'INITIATING DIGITALOCEAN DEPLOY MATRIX...' : 'INITIATING CLOUD BUILD MATRIX...');
   const [isCompleted, setIsCompleted] = useState(false);
@@ -78,51 +80,24 @@ export const PixelBuildScreen: React.FC<PixelBuildScreenProps> = ({
     }
   }, [secondsElapsed, isCompleted, isError, targetVersion]);
 
-  // Active polling against Render cloud service to detect completion
+  // Active polling against cloud service to detect completion
   useEffect(() => {
+    if (isCompleted) return;
     let unmounted = false;
     let successTriggered = false;
-
-    const pollStatus = async () => {
-      if (successTriggered || unmounted) return;
-      try {
-        const res = await api<any>('/update/status');
-        if (unmounted) return;
-
-        // If the backend reports completed, succeeded, or update finished
-        if (
-          res.status === 'completed' ||
-          res.last_apply_status === 'succeeded' ||
-          (!res.update_available && !['queued', 'applying', 'deploying', 'building', 'restarting'].includes(res.status))
-        ) {
-          triggerSuccess();
-          return;
-        }
-
-        if (res.last_apply_status === 'failed') {
-          setIsError(true);
-          setErrorMessage(res.last_apply_message || 'Cloud build returned an error. Check server logs.');
-          return;
-        }
-      } catch (err) {
-        // Services restarts container mid-deploy, which causes brief connection drop.
-        if ((isDO ? secondsElapsed > 2 : secondsElapsed > 30) && !isCompleted) {
-          setStatusMessage(isDO ? 'CONTAINER RESTARTING ON HOST... AWAITING PORT...' : 'CONTAINER RESTARTING IN CLOUD... AWAITING PORT...');
-        }
-      }
-    };
 
     const triggerSuccess = () => {
       if (successTriggered) return;
       successTriggered = true;
+      const elapsed = secondsElapsedRef.current;
       setProgress(100);
       setIsCompleted(true);
       setStatusMessage('★ BUILD COMPLETE & VERIFIED HEALTHY! ★');
       setLogs((l) => [
         ...l,
-        `> [${formatTime(secondsElapsed)}] STATUS: 200 OK — CONTAINER HEALTH VERIFIED!`,
-        `> [${formatTime(secondsElapsed)}] ★ LEVEL UP! VTAB REPORTING SERVICES IS LIVE! ★`,
-        `> [${formatTime(secondsElapsed)}] RELOADING FRESH WORKSPACE...`
+        `> [${formatTime(elapsed)}] STATUS: 200 OK — CONTAINER HEALTH VERIFIED!`,
+        `> [${formatTime(elapsed)}] ★ LEVEL UP! VTAB REPORTING SERVICES IS LIVE! ★`,
+        `> [${formatTime(elapsed)}] RELOADING FRESH WORKSPACE...`
       ]);
 
       try {
@@ -138,12 +113,47 @@ export const PixelBuildScreen: React.FC<PixelBuildScreenProps> = ({
       }, 1200);
     };
 
+    const pollStatus = async () => {
+      if (successTriggered || unmounted) return;
+      try {
+        const res = await api<any>(`/update/status?_t=${Date.now()}`);
+        if (unmounted) return;
+
+        // If the backend reports completed, succeeded, idle, or no active update in progress
+        if (
+          res.status === 'completed' ||
+          res.status === 'idle' ||
+          res.last_apply_status === 'succeeded' ||
+          (!res.update_available && !['queued', 'applying', 'deploying', 'building', 'restarting'].includes(res.status))
+        ) {
+          triggerSuccess();
+          return;
+        }
+
+        if (res.last_apply_status === 'failed') {
+          try {
+            localStorage.removeItem('vtab_building_update');
+          } catch {}
+          setIsError(true);
+          setErrorMessage(res.last_apply_message || 'Cloud build returned an error. Check server logs.');
+          return;
+        }
+      } catch {
+        // Service restarts container mid-deploy, which causes brief connection drop.
+        const elapsed = secondsElapsedRef.current;
+        if ((isDO ? elapsed > 2 : elapsed > 30) && !successTriggered) {
+          setStatusMessage(isDO ? 'CONTAINER RESTARTING ON HOST... AWAITING PORT...' : 'CONTAINER RESTARTING IN CLOUD... AWAITING PORT...');
+        }
+      }
+    };
+
+    void pollStatus();
     const pollInterval = setInterval(pollStatus, 2000);
     return () => {
       unmounted = true;
       clearInterval(pollInterval);
     };
-  }, [secondsElapsed, isCompleted]);
+  }, [isCompleted, isDO]);
 
   const formatTime = (secs: number) => {
     const m = Math.floor(secs / 60);
