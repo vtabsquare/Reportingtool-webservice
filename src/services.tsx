@@ -2,6 +2,8 @@ import{useEffect,useState}from'react';
 import SupabaseAuthGate from'./v11/SupabaseAuthGate';
 import CloudWorkspace from'./v11/CloudWorkspace';
 import PublishedViewer from'./v11/PublishedViewer';
+import SupportChatbot from'./components/SupportChatbot';
+import{api}from'./api';
 
 const SERVICES_COLOR_MODE_KEY='vtab-services-color-mode';
 const initialColorMode=()=>{
@@ -56,5 +58,7 @@ export default function Services(){
   }
 
  if(!session)return <SupabaseAuthGate onSignedIn={setSession}/>;
- return <CloudWorkspace session={session}/>;
+ const activePath=typeof window!=='undefined'?window.location.pathname.replace(/^\/+/,'').split('/')[0]:'';
+ const viewName=activePath?activePath.replace(/[-_]+/g,' '):'Cloud Workspace';
+ return <><CloudWorkspace session={session}/><SupportChatbot source="services" apiBase="/service/ticket-center" apiFetch={api} currentView={viewName} userEmail={session?.user?.email||null} appVersion="6.0.0"/></>;
 }

@@ -75,25 +75,61 @@ except Exception as exc:
 # or needs recovery. Data/Transform/Model endpoints initialize it lazily.
 store=Store(); app=FastAPI(title='VTAB Reporting Studio API',version=PRODUCT_VERSION)
 
-def _ticket_center_link(payload: dict) -> dict:
+def _ticket_center_request(path: str, *, method: str = 'GET', payload: dict | None = None, timeout: int = 90) -> dict:
     base = os.environ.get('VTAB_TICKET_CENTER_URL', 'https://ticketing.139.59.32.39.nip.io').rstrip('/')
     key = os.environ.get('VTAB_TICKET_INTEGRATION_KEY', '').strip()
     if not key:
         raise HTTPException(503, 'VTAB Ticket Center integration is not configured.')
-    request = urllib.request.Request(base + '/api/integrations/link', data=json.dumps(payload).encode('utf-8'), method='POST', headers={'Content-Type': 'application/json', 'X-VTAB-Integration-Key': key})
+    headers = {'X-VTAB-Integration-Key': key}
+    data = None
+    if payload is not None:
+        headers['Content-Type'] = 'application/json'
+        data = json.dumps(payload).encode('utf-8')
+    request = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=12) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as error:
         detail = error.read().decode('utf-8', errors='replace')
-        raise HTTPException(error.code, f'Ticket Center rejected the handoff: {detail}') from error
+        raise HTTPException(error.code, f'Ticket Center rejected the request: {detail}') from error
     except Exception as error:
         raise HTTPException(502, 'VTAB Ticket Center is currently unavailable.') from error
+
+def _ticket_center_link(payload: dict) -> dict:
+    return _ticket_center_request('/api/integrations/link', method='POST', payload=payload, timeout=12)
+
+def _jwt_email_claim(authorization: str | None) -> str:
+    token = (authorization or '').replace('Bearer ', '', 1).strip() if authorization else ''
+    parts = token.split('.')
+    if len(parts) != 3:
+        return ''
+    try:
+        import base64 as _b64
+        padded = parts[1] + '=' * (-len(parts[1]) % 4)
+        claims = json.loads(_b64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+        return str(claims.get('email') or '').strip().lower()
+    except Exception:
+        return ''
+
+def _resolve_ticket_email(user: dict, payload: dict, authorization: str | None, fallback: str = 'services-user@vtab.local') -> str:
+    placeholders = {'', 'cloud@vtab', 'reporter@vtab.local', 'services-user@vtab.local', 'desktop-user@vtab.local'}
+    for candidate in (
+        user.get('email'),
+        _jwt_email_claim(authorization),
+        payload.get('reporter_email'),
+        payload.get('actor_email'),
+        payload.get('author_email'),
+        payload.get('email'),
+    ):
+        clean = str(candidate or '').strip().lower()
+        if clean and '@' in clean and clean not in placeholders:
+            return clean
+    return fallback
 
 @app.post('/api/v1/service/ticket-center/link')
 def service_ticket_center_link(payload: dict, authorization: str | None = Header(default=None)):
     user = _workspace_user(authorization)
-    email = str(user.get('email') or payload.get('email') or 'services-user@vtab.local').strip().lower()
+    email = _resolve_ticket_email(user, payload, authorization)
     return _ticket_center_link({
         'user_id': str(user.get('id') or email),
         'email': email,
@@ -105,6 +141,93 @@ def service_ticket_center_link(payload: dict, authorization: str | None = Header
         'source': str(payload.get('source') or 'services'),
         'open_view': payload.get('open_view') or 'submit',
     })
+
+@app.post('/api/v1/service/ticket-center/tickets')
+def service_ticket_center_create(payload: dict, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    email = _resolve_ticket_email(user, payload, authorization)
+    return _ticket_center_request('/api/integrations/tickets', method='POST', payload={
+        'title': str(payload.get('title') or '').strip(),
+        'description': str(payload.get('description') or '').strip(),
+        'steps_to_reproduce': payload.get('steps_to_reproduce'),
+        'category': str(payload.get('category') or 'bug').strip().lower(),
+        'severity': str(payload.get('severity') or 'medium').strip().lower(),
+        'source': str(payload.get('source') or 'services'),
+        'app_version': str(payload.get('app_version') or PRODUCT_VERSION),
+        'os_info': payload.get('os_info') or {},
+        'diagnostic_logs': payload.get('diagnostic_logs'),
+        'workspace_id': payload.get('workspace_id'),
+        'reporter_email': email,
+        'reporter_user_id': email if user.get('id') == 'supabase-cloud-user' else str(user.get('id') or email),
+        'attachments': payload.get('attachments') or [],
+    }, timeout=90)
+
+@app.get('/api/v1/service/ticket-center/tickets')
+def service_ticket_center_list(limit: int = 6, email: str | None = None, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    resolved = _resolve_ticket_email(user, {'email': email or ''}, authorization, fallback='')
+    q = f'limit={max(1, min(int(limit or 6), 20))}'
+    if resolved:
+        q += f'&email={urllib.parse.quote(resolved, safe="")}'
+    return _ticket_center_request(f'/api/integrations/tickets?{q}', method='GET', timeout=15)
+
+@app.get('/api/v1/service/ticket-center/tickets/{ticket_ref}')
+def service_ticket_center_get(ticket_ref: str, authorization: str | None = Header(default=None)):
+    _workspace_user(authorization)
+    return _ticket_center_request(f'/api/integrations/tickets/{urllib.parse.quote(str(ticket_ref).strip().lstrip("#"), safe="")}', method='GET', timeout=20)
+
+@app.post('/api/v1/service/ticket-center/tickets/{ticket_ref}/escalate')
+def service_ticket_center_escalate(ticket_ref: str, payload: dict, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    email = _resolve_ticket_email(user, payload, authorization)
+    return _ticket_center_request(f'/api/integrations/tickets/{urllib.parse.quote(str(ticket_ref).strip().lstrip("#"), safe="")}/escalate', method='POST', payload={
+        'reason': str(payload.get('reason') or 'User requested escalation via Services Support Chatbot').strip(),
+        'actor_email': email,
+    }, timeout=20)
+
+@app.post('/api/v1/service/ticket-center/chat')
+def service_ticket_center_chat(payload: dict, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    email = _resolve_ticket_email(user, payload, authorization)
+    return _ticket_center_request('/api/integrations/chat/message', method='POST', payload={
+        'message': str(payload.get('message') or '').strip(),
+        'history': payload.get('history') or [],
+        'source': str(payload.get('source') or 'services'),
+        'current_view': payload.get('current_view'),
+        'workspace_id': payload.get('workspace_id'),
+        'app_version': str(payload.get('app_version') or PRODUCT_VERSION),
+        'os_info': payload.get('os_info') or {},
+        'diagnostic_logs': payload.get('diagnostic_logs'),
+        'reporter_email': email,
+        'reporter_user_id': email if user.get('id') == 'supabase-cloud-user' else str(user.get('id') or email),
+        'attachments': payload.get('attachments') or [],
+    }, timeout=90)
+
+@app.post('/api/v1/service/ticket-center/tickets/{ticket_ref}/chat/request')
+def service_ticket_center_chat_request(ticket_ref: str, payload: dict, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    email = _resolve_ticket_email(user, payload, authorization)
+    ref = urllib.parse.quote(str(ticket_ref).strip().lstrip('#'), safe='')
+    return _ticket_center_request(f'/api/integrations/tickets/{ref}/chat/request', method='POST', payload={
+        'reason': str(payload.get('reason') or 'User requested live chat with a developer').strip(),
+        'actor_email': email,
+    }, timeout=20)
+
+@app.get('/api/v1/service/ticket-center/tickets/{ticket_ref}/chat/messages')
+def service_ticket_center_chat_messages(ticket_ref: str, authorization: str | None = Header(default=None)):
+    _workspace_user(authorization)
+    ref = urllib.parse.quote(str(ticket_ref).strip().lstrip('#'), safe='')
+    return _ticket_center_request(f'/api/integrations/tickets/{ref}/chat/messages', method='GET', timeout=20)
+
+@app.post('/api/v1/service/ticket-center/tickets/{ticket_ref}/chat/messages')
+def service_ticket_center_chat_send(ticket_ref: str, payload: dict, authorization: str | None = Header(default=None)):
+    user = _workspace_user(authorization)
+    email = _resolve_ticket_email(user, payload, authorization)
+    ref = urllib.parse.quote(str(ticket_ref).strip().lstrip('#'), safe='')
+    return _ticket_center_request(f'/api/integrations/tickets/{ref}/chat/messages', method='POST', payload={
+        'body': str(payload.get('body') or '').strip(),
+        'author_email': email,
+    }, timeout=20)
 
 app.include_router(data_bridge_router)
 # Compress larger API responses (report definitions, visual rows and export

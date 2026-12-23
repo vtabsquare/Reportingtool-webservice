@@ -561,7 +561,7 @@ export default function CloudWorkspace({ session }: { session: any }) {
           <div style={{ position: 'relative' }} onClick={e => e.stopPropagation()}>
             <button
               className={`pbi-header-icon-btn ${viewMode === 'help_support' || helpMenuOpen ? 'active' : ''}`}
-              title="Help & Report an issue"
+              title="Help + support"
               onClick={() => { setUserMenuOpen(false); setHelpMenuOpen(open => !open); }}
               style={viewMode === 'help_support' || helpMenuOpen ? { background: '#f0f0f0', borderRadius: 4 } : undefined}
             >
@@ -573,23 +573,6 @@ export default function CloudWorkspace({ session }: { session: any }) {
                 borderRadius: 8, boxShadow: '0 8px 30px rgba(0,0,0,0.14)', border: '1px solid #e1e1e1',
                 padding: 6, zIndex: 200, color: '#242424'
               }}>
-                <button
-                  type="button"
-                  onClick={() => void openReportIssue()}
-                  style={{
-                    width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                    gap: 8, padding: '8px 10px', border: 'none', background: 'transparent',
-                    color: '#0f172a', borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: 'pointer', textAlign: 'left'
-                  }}
-                  onMouseEnter={e => { e.currentTarget.style.background = '#f0f7fc'; }}
-                  onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <HelpCircle size={15} color="#0f6cbd" />
-                    Report an issue
-                  </span>
-                  <ExternalLink size={12} color="#64748b" />
-                </button>
                 <button
                   type="button"
                   onClick={() => { setHelpMenuOpen(false); setViewMode('help_support'); }}
