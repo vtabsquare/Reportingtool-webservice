@@ -4361,8 +4361,8 @@ if (_DIST_WEB / "index.html").is_file():
             return FileResponse(target)
         index_file = _DIST_WEB / "index.html"
         html = index_file.read_text(encoding="utf-8")
-        supabase_url = os.environ.get("VITE_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "https://asjscibujiikthxmpxgg.supabase.co"
-        supabase_anon_key = os.environ.get("VITE_SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("VITE_SUPABASE_SERVICE_ROLE_KEY") or "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFzanNjaWJ1amlpa3RoeG1weGdnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc4OTg5MDIsImV4cCI6MjEwMzQ3NDkwMn0._ruAu1DRXerWX5kCUYOyaOFmNclIB0TZoZXTiMotQMM"
+        supabase_url = os.environ.get("VITE_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "https://fyqxffpioyguhtfrbgbb.supabase.co"
+        supabase_anon_key = os.environ.get("VITE_SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("VITE_SUPABASE_SERVICE_ROLE_KEY") or "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ5cXhmZnBpb3lndWh0ZnJiZ2JiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgwOTM2OTUsImV4cCI6MjExMzY2OTY5NX0.X6SbXy17MBiNFJw7emqpgl0LV7cLP6du-Rcs85pe6tI"
         if supabase_url and supabase_anon_key:
             injection = f'<script>window.__VTAB_CONFIG__={{"supabaseUrl":{json.dumps(supabase_url)},"supabaseAnonKey":{json.dumps(supabase_anon_key)}}};</script>'
             html = f"{injection}\n{html}"
